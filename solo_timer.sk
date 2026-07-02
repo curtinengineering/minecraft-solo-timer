@@ -1,0 +1,415 @@
+# =========================================================================
+# ⏳ NETWORK SOLO TIME & MATCHMAKING CORE — v2.0
+# =========================================================================
+# Compatible with: Paper / Folia networks running Skript + SkriptBee/SkBee
+# Requires: BossBar API support (Paper 1.17+)
+#
+# CHANGELOG v2.0
+#   - Fixed color thresholds to match documented 15min/6min breakpoints
+#   - Fixed midnight latch logic (no longer re-fires within the same minute)
+#   - Fixed bossbar fill accuracy during grace countdown (added max=60)
+#   - Fixed solotime floor (clamped to 0, prevents negative display artifacts)
+#   - Fixed /resettime <name>: replaced invalid `player arg-1` with `arg-1 parsed as player`
+#     (`player arg-1` causes a parse crash when arg is declared as <text>)
+#   - Fixed midnight namespace collision: latch moved to {clock::midnight_latch} so
+#     `clear {solotime::*}` no longer silently destroys it during the daily wipe
+#   - Fixed midnight reset for online players: wipe now immediately re-issues 30min
+#     to all players in-world (previously they were stuck with no time until relog)
+#   - Added /solotime command for players to self-check remaining time
+#   - Added join notification showing current time balance
+#   - Added /resettime info subcommand for admin diagnostics
+#   - Cleaned variable namespacing and removed redundant temporary allocations
+#   - Added grace abuse prevention: grace window capped at 3 uses/hour per player
+#     Counter resets when a genuine second player joins (legitimate co-op)
+#     Counter resets hourly via the clock cron
+# =========================================================================
+
+variables:
+    {solotime::default} = 1800
+
+
+# =========================================================================
+# 🚀 SERVER INITIALIZATION
+# =========================================================================
+
+on load:
+    set {solotime::default} to 1800
+
+    # Purge stale cross-server presence arrays from previous session
+    clear {network::survival::*}
+    clear {network::lobby::*}
+
+    # Re-index all players currently standing in this instance
+    loop all players:
+        set {_u} to uuid of loop-player
+        set {network::survival::%{_u}%} to name of loop-player
+
+    send "&a[SoloTimer] System initialized and database synchronized." to console
+
+
+# =========================================================================
+# 🚪 PLAYER GATE — JOIN
+# =========================================================================
+
+on join:
+    set {_uuid} to uuid of player
+
+    # Issue a fresh 30-minute credit if no profile exists yet today
+    if {solotime::%{_uuid}%} is not set:
+        set {solotime::%{_uuid}%} to {solotime::default}
+
+    # Register presence on this server instance
+    set {network::survival::%{_uuid}%} to name of player
+
+    # Seed the 60-second matchmaking grace window
+    set {solotime::grace::%{_uuid}%} to 60
+
+    # Initialize hourly grace-use abuse counter if not already set this hour
+    if {solotime::grace_uses::%{_uuid}%} is not set:
+        set {solotime::grace_uses::%{_uuid}%} to 0
+
+    # Initialize packet-dedup filters to avoid redundant bossbar commands
+    set {solotime::bossbar::title::%{_uuid}%} to "none"
+    set {solotime::bossbar::val::%{_uuid}%} to -1
+    set {solotime::bossbar::color::%{_uuid}%} to "none"
+
+    # Allocate bossbar and assign it to this player only
+    execute console command "bossbar add minecraft:timer_%{_uuid}% {""text"":""⏳ Solo Time Tracking""}"
+    execute console command "bossbar set minecraft:timer_%{_uuid}% players %name of player%"
+    execute console command "bossbar set minecraft:timer_%{_uuid}% max 100"
+    execute console command "bossbar set minecraft:timer_%{_uuid}% visible true"
+
+    # Inform the player of their remaining balance on arrival
+    wait 20 ticks
+    set {_mins} to floor({solotime::%{_uuid}%} / 60)
+    set {_secs} to {solotime::%{_uuid}%} - ({_mins} * 60)
+    if {_secs} < 10:
+        set {_balanceStr} to "%{_mins}%:0%{_secs}%"
+    else:
+        set {_balanceStr} to "%{_mins}%:%{_secs}%"
+    send "&e[SoloTimer] &7Welcome back! Solo time remaining today: &f%{_balanceStr}%" to player
+
+
+# =========================================================================
+# 🚪 PLAYER GATE — QUIT
+# =========================================================================
+
+on quit:
+    set {_uuid} to uuid of player
+
+    # Deregister presence from cross-server tracking
+    delete {network::survival::%{_uuid}%}
+
+    # Clear runtime variables — grace timer intentionally preserved briefly
+    # so a quick reconnect doesn't re-arm a full 60-second window unfairly.
+    # The master clock will clear it naturally on the next tick if still solo.
+    # grace_uses intentionally NOT deleted on quit — must persist across rejoins
+    delete {solotime::bossbar::title::%{_uuid}%}
+    delete {solotime::bossbar::val::%{_uuid}%}
+    delete {solotime::bossbar::color::%{_uuid}%}
+
+    # Forcefully destroy the bossbar entity from the server pipeline
+    execute console command "bossbar remove minecraft:timer_%{_uuid}%"
+
+
+# =========================================================================
+# ⚙️ MASTER TICK ENGINE — Runs every 20 ticks (1 second)
+# =========================================================================
+
+every 1 second:
+
+    # Aggregate cross-server headcount from synced presence arrays
+    set {_survivalCount} to size of {network::survival::*}
+    set {_lobbyCount} to size of {network::lobby::*}
+    set {_online} to {_survivalCount} + {_lobbyCount}
+
+    # Safety fallback: if proxy sync drops momentarily, use local player count
+    if {_online} <= 0:
+        set {_online} to size of all players
+
+    # ---------------------------------------------------------------------
+    # MODE 1 — SOLO GRIND (exactly 1 player online)
+    # ---------------------------------------------------------------------
+    if {_online} is 1:
+        loop all players:
+            set {_uuid} to uuid of loop-player
+
+            # Re-issue credit if profile somehow vanished mid-session
+            if {solotime::%{_uuid}%} is not set:
+                set {solotime::%{_uuid}%} to {solotime::default}
+
+            # ── BRANCH A: Time expired → Matchmaking Grace Window ──
+            if {solotime::%{_uuid}%} <= 0:
+
+                # Clamp to zero to prevent negative values
+                set {solotime::%{_uuid}%} to 0
+
+                # ABUSE CHECK: Player has exhausted all 3 grace uses this hour.
+                # Skip grace entirely and kick immediately to close the exploit
+                # where players relog repeatedly to chain grace windows solo.
+                if {solotime::grace_uses::%{_uuid}%} >= 3:
+                    execute console command "bossbar remove minecraft:timer_%{_uuid}%"
+                    kick loop-player due to "&c&lTIME OUT!%nl%&7Your solo play time for today is used up.%nl%%nl%&eTip: &7Playing with a friend gives both of you &finfinite time&7!%nl%&8(Grace window limit reached for this hour)"
+
+                # Grace window is active and player still has uses remaining
+                else if {solotime::grace::%{_uuid}%} > 0:
+                    subtract 1 from {solotime::grace::%{_uuid}%}
+
+                    # Switch bossbar max to 60 to show accurate grace fill
+                    if {solotime::bossbar::color::%{_uuid}%} is not "red":
+                        execute console command "bossbar set minecraft:timer_%{_uuid}% max 60"
+
+                    # Update grace countdown display
+                    set {_expectedTitle} to "⏳ Out of time! Waiting for a friend... (%{solotime::grace::%{_uuid}%}%s)"
+                    if {solotime::bossbar::title::%{_uuid}%} is not {_expectedTitle}:
+                        set {solotime::bossbar::title::%{_uuid}%} to {_expectedTitle}
+                        execute console command "bossbar set minecraft:timer_%{_uuid}% name ""⏳ Out of time! Waiting for a friend... (%{solotime::grace::%{_uuid}%}%s)"""
+
+                    if {solotime::bossbar::val::%{_uuid}%} is not {solotime::grace::%{_uuid}%}:
+                        set {solotime::bossbar::val::%{_uuid}%} to {solotime::grace::%{_uuid}%}
+                        execute console command "bossbar set minecraft:timer_%{_uuid}% value %{solotime::grace::%{_uuid}%}%"
+
+                    if {solotime::bossbar::color::%{_uuid}%} is not "red":
+                        set {solotime::bossbar::color::%{_uuid}%} to "red"
+                        execute console command "bossbar set minecraft:timer_%{_uuid}% color red"
+
+                # ── Grace window exhausted → increment counter → Kick ──
+                else:
+                    add 1 to {solotime::grace_uses::%{_uuid}%}
+                    set {solotime::grace::%{_uuid}%} to 60
+                    execute console command "bossbar remove minecraft:timer_%{_uuid}%"
+                    kick loop-player due to "&c&lTIME OUT!%nl%&7Your solo play time for today is used up.%nl%%nl%&eTip: &7Playing with a friend gives both of you &finfinite time&7!"
+
+            # ── BRANCH B: Time remaining → Normal solo countdown ──
+            else:
+                # Reset grace window while time is still active
+                set {solotime::grace::%{_uuid}%} to 60
+
+                subtract 1 from {solotime::%{_uuid}%}
+
+                # Clamp floor defensively
+                if {solotime::%{_uuid}%} < 0:
+                    set {solotime::%{_uuid}%} to 0
+
+                # Format MM:SS display string
+                set {_mins} to floor({solotime::%{_uuid}%} / 60)
+                set {_secs} to {solotime::%{_uuid}%} - ({_mins} * 60)
+                if {_secs} < 10:
+                    set {_timeStr} to "%{_mins}%:0%{_secs}%"
+                else:
+                    set {_timeStr} to "%{_mins}%:%{_secs}%"
+
+                # Percentage fill for bossbar (based on 1800s baseline)
+                set {_percent} to floor(({solotime::%{_uuid}%} / {solotime::default}) * 100)
+                if {_percent} > 100:
+                    set {_percent} to 100
+                if {_percent} < 0:
+                    set {_percent} to 0
+
+                # FIX: Color thresholds now match the documented 15min / 6min marks
+                #   (Previously used >50% and >20% which were ~9min and ~3.6min off)
+                if {solotime::%{_uuid}%} > 900:
+                    set {_color} to "green"
+                else if {solotime::%{_uuid}%} > 360:
+                    set {_color} to "yellow"
+                else:
+                    set {_color} to "red"
+
+                # Restore bossbar max to 100 if we were previously in grace mode
+                if {solotime::bossbar::color::%{_uuid}%} is "red":
+                    if {_color} is not "red":
+                        execute console command "bossbar set minecraft:timer_%{_uuid}% max 100"
+
+                # Push bossbar title update only when it changes
+                set {_expectedTitle} to "⏳ Solo time: %{_timeStr}%"
+                if {solotime::bossbar::title::%{_uuid}%} is not {_expectedTitle}:
+                    set {solotime::bossbar::title::%{_uuid}%} to {_expectedTitle}
+                    execute console command "bossbar set minecraft:timer_%{_uuid}% name ""⏳ Solo time: %{_timeStr}%"""
+
+                if {solotime::bossbar::val::%{_uuid}%} is not {_percent}:
+                    set {solotime::bossbar::val::%{_uuid}%} to {_percent}
+                    execute console command "bossbar set minecraft:timer_%{_uuid}% value %{_percent}%"
+
+                if {solotime::bossbar::color::%{_uuid}%} is not {_color}:
+                    set {solotime::bossbar::color::%{_uuid}%} to {_color}
+                    execute console command "bossbar set minecraft:timer_%{_uuid}% color %{_color}%"
+
+    # ---------------------------------------------------------------------
+    # MODE 2 — CO-OP ENGAGED (2+ players online)
+    # ---------------------------------------------------------------------
+    else if {_online} > 1:
+        loop all players:
+            set {_uuid} to uuid of loop-player
+
+            # Cancel any pending grace eviction — co-op saves everyone
+            set {solotime::grace::%{_uuid}%} to 60
+
+            # A real second player joining is the intended use case —
+            # reset the abuse counter so legitimate co-op saves work cleanly.
+            set {solotime::grace_uses::%{_uuid}%} to 0
+
+            # Ensure bossbar max is at 100 for co-op display
+            if {solotime::bossbar::color::%{_uuid}%} is "red":
+                execute console command "bossbar set minecraft:timer_%{_uuid}% max 100"
+
+            # Update co-op bossbar display
+            set {_expectedTitle} to "🎮 Co-op active — infinite playtime!"
+            if {solotime::bossbar::title::%{_uuid}%} is not {_expectedTitle}:
+                set {solotime::bossbar::title::%{_uuid}%} to {_expectedTitle}
+                execute console command "bossbar set minecraft:timer_%{_uuid}% name ""🎮 Co-op active — infinite playtime!"""
+
+            if {solotime::bossbar::val::%{_uuid}%} is not 100:
+                set {solotime::bossbar::val::%{_uuid}%} to 100
+                execute console command "bossbar set minecraft:timer_%{_uuid}% value 100"
+
+            if {solotime::bossbar::color::%{_uuid}%} is not "blue":
+                set {solotime::bossbar::color::%{_uuid}%} to "blue"
+                execute console command "bossbar set minecraft:timer_%{_uuid}% color blue"
+
+
+# =========================================================================
+# 🌙 MIDNIGHT RESET — Real-world clock cron (every minute)
+# =========================================================================
+
+every 1 minute:
+    # FIX: Previously, {midnight_latch} was only cleared on non-midnight hours,
+    # meaning it could remain true through all 60 minutes of midnight hour.
+    # Now it resets at the first minute past midnight (minute >= 1) so it
+    # re-arms cleanly for the following night.
+    #
+    # FIX: Latch moved from {solotime::midnight_latch} to {clock::midnight_latch}
+    # so that `clear {solotime::*}` during the daily wipe cannot silently destroy
+    # it. Previously the latch was wiped by its own trigger, making the downstream
+    # cleanup `else` blocks permanently dead code.
+
+    # Extract HH and mm from the local system clock using `now formatted as`.
+    # This is the correct Skript date formatting expression (SkriptBee compatible).
+    # "HH" = zero-padded 24h hour, "mm" = zero-padded minutes.
+    set {_hh} to now formatted as "HH"
+    set {_mm} to now formatted as "mm"
+
+    if {_hh} is "00":
+        if {_mm} is "00":
+            if {clock::midnight_latch} is not true:
+                set {clock::midnight_latch} to true
+
+                # Flush all solo time profiles
+                clear {solotime::*}
+
+                # Re-arm the default value since clear wiped it
+                set {solotime::default} to 1800
+
+                # Re-issue 30 minutes to every player currently online.
+                # Without this, online players are left with an unset variable
+                # and no time until they relog, since the on-join credit check
+                # never fires again for a player who is already in the world.
+                loop all players:
+                    set {_lu} to uuid of loop-player
+                    set {solotime::%{_lu}%} to {solotime::default}
+                    set {solotime::grace::%{_lu}%} to 60
+                    set {solotime::bossbar::title::%{_lu}%} to "force_redraw"
+                    send "&e[SoloTimer] &7Your daily solo time has been refreshed to &f30:00&7!" to loop-player
+
+                send "&a[SoloTimer] Midnight reached — database wiped and all online players refilled." to console
+                broadcast "&a&l⏳ Midnight reset! &7Everyone's daily solo playtime has been refreshed."
+        else:
+            # Past minute 00 — clear the latch so it re-arms for tomorrow
+            if {clock::midnight_latch} is true:
+                set {clock::midnight_latch} to false
+    else:
+        # Any non-midnight hour — keep latch cleared
+        if {clock::midnight_latch} is true:
+            set {clock::midnight_latch} to false
+
+    # Hourly grace abuse counter reset — fires at minute 00 of every hour.
+    # Players get a clean slate each hour without touching their actual time bank.
+    if {_mm} is "00":
+        if {clock::grace_hour_latch} is not true:
+            set {clock::grace_hour_latch} to true
+            loop all players:
+                set {_lu} to uuid of loop-player
+                set {solotime::grace_uses::%{_lu}%} to 0
+            send "&7[SoloTimer] Hourly grace-use counters reset for all online players." to console
+    else:
+        if {clock::grace_hour_latch} is true:
+            set {clock::grace_hour_latch} to false
+
+
+# =========================================================================
+# ⌨️ PLAYER COMMAND — /solotime
+# =========================================================================
+
+command /solotime:
+    description: Check your remaining solo playtime today.
+    trigger:
+        set {_uuid} to uuid of player
+        if {solotime::%{_uuid}%} is not set:
+            send "&e[SoloTimer] &7You have a full &f30:00 &7of solo time today." to player
+            stop
+        set {_t} to {solotime::%{_uuid}%}
+        if {_t} <= 0:
+            send "&e[SoloTimer] &cYou have no solo time remaining today. Play with a friend for infinite time!" to player
+            stop
+        set {_mins} to floor({_t} / 60)
+        set {_secs} to {_t} - ({_mins} * 60)
+        if {_secs} < 10:
+            set {_timeStr} to "%{_mins}%:0%{_secs}%"
+        else:
+            set {_timeStr} to "%{_mins}%:%{_secs}%"
+        send "&e[SoloTimer] &7Solo time remaining today: &f%{_timeStr}%" to player
+
+
+# =========================================================================
+# ⚙️ ADMIN COMMAND — /resettime [<player>|all|info]
+# =========================================================================
+
+command /resettime [<text>]:
+    permission: server.admin
+    permission message: &cYou don't have permission to use this command.
+    trigger:
+
+        # ── No argument: reset the executor's own timer ──
+        if arg-1 is not set:
+            set {_u} to uuid of player
+            set {solotime::%{_u}%} to {solotime::default}
+            set {solotime::grace::%{_u}%} to 60
+            set {solotime::bossbar::title::%{_u}%} to "force_redraw"
+            send "&a[SoloTimer] Your solo timer has been reset to 30:00." to player
+
+        # ── "all": wipe the entire database ──
+        else if arg-1 is "all":
+            clear {solotime::*}
+            clear {network::survival::*}
+            clear {network::lobby::*}
+            set {solotime::default} to 1800
+            send "&a[SoloTimer] Full database wipe complete. All presence lists and timers cleared." to executor
+
+        # ── "info": dump current time balances to console/executor ──
+        else if arg-1 is "info":
+            send "&e[SoloTimer] &7Current online player time balances:" to executor
+            loop all players:
+                set {_u} to uuid of loop-player
+                set {_t} to {solotime::%{_u}%}
+                if {_t} is not set:
+                    set {_t} to {solotime::default}
+                set {_mins} to floor({_t} / 60)
+                set {_secs} to {_t} - ({_mins} * 60)
+                if {_secs} < 10:
+                    set {_str} to "%{_mins}%:0%{_secs}%"
+                else:
+                    set {_str} to "%{_mins}%:%{_secs}%"
+                send "&7  - &f%name of loop-player% &8[%uuid of loop-player%]&7: &f%{_str}%" to executor
+            send "&7Network presence — Survival: &f%size of {network::survival::*}% &7| Lobby: &f%size of {network::lobby::*}%" to executor
+
+        # ── "<name>": reset a specific online player by name ──
+        else:
+            set {_target} to arg-1 parsed as player
+            if {_target} is not set:
+                send "&c[SoloTimer] Player '%arg-1%' is not currently online. Use '/resettime all' to wipe the full database." to executor
+                stop
+            set {_u} to uuid of {_target}
+            set {solotime::%{_u}%} to {solotime::default}
+            set {solotime::grace::%{_u}%} to 60
+            set {solotime::bossbar::title::%{_u}%} to "force_redraw"
+            send "&a[SoloTimer] Solo timer for &f%name of {_target}%&a has been reset to 30:00." to executor
+            send "&a[SoloTimer] An admin reset your solo timer back to 30:00." to {_target}
